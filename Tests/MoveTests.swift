@@ -72,6 +72,19 @@ struct MoveTests {
         let stored = try JSONEncoder().encode([grant])
         try check("Folder identities survive storage", JSONDecoder().decode([AllowedFolder].self, from: stored) == [grant])
         let mover = FileMover(allowed: [grant])
+        for subpath in ["Library/CloudStorage/Provider", "Library/Mobile Documents/iCloud"] {
+            let synced = root + "/" + subpath
+            try fm.createDirectory(atPath: synced, withIntermediateDirectories: true)
+            try write(synced + "/File", "test")
+            do {
+                _ = try mover.cut([synced + "/File"])
+                throw Failure(name: "Cloud source accepted")
+            } catch MoveError.cloud { print("PASS  Block known cloud source") }
+            do {
+                _ = try mover.review(mover.cut([file]), into: synced)
+                throw Failure(name: "Cloud destination accepted")
+            } catch MoveError.cloud { print("PASS  Block known cloud destination") }
+        }
         try rejected("No implicit access to the sample") { _ = try FileMover(allowed: []).cut([file]) }
         try rejected("Do not move the approved root") { _ = try mover.cut([root]) }
         try rejected("Sibling with the same prefix is outside") { _ = try mover.cut([outside + "/other"]) }
@@ -231,6 +244,53 @@ struct MoveTests {
         try check("Only retryable failures stay pending",
                   session.confirm(stale, selection: id).map(\.error) == [.changed, .conflict]
                   && session.review(selection: id, destination: target).items.map(\.path) == [batch + "/stays"])
+
+        let undoSource = root + "/Undo"
+        let undoTarget = root + "/Undo Target"
+        try mkdir(undoSource)
+        try mkdir(undoTarget)
+        try mkdir(undoSource + "/Folder")
+        try write(undoSource + "/Folder/.hidden", "hidden")
+        try write(undoSource + "/Item.txt", "moving")
+        try write(undoTarget + "/Item.txt", "existing")
+        let originalItem = try inode(undoSource + "/Item.txt")
+        var undoSession = MoveSession(allowed: [grant])
+        try undoSession.cut([undoSource + "/Item.txt", undoSource + "/Folder"], id: id, clipboardVersion: 44)
+        let undoReview = try undoSession.review(selection: id, destination: undoTarget)
+        try check("Undo history starts empty", undoSession.undoRecords.isEmpty)
+        try check("Record only completed moves", undoSession.confirm(undoReview, selection: id, conflicts: .keepBoth).isEmpty
+                  && undoSession.undoRecords.map(\.current.path) == [undoTarget + "/Item (2).txt", undoTarget + "/Folder"])
+        let history = undoSession.undoRecords
+        try write(undoSource + "/Item.txt", "new occupant")
+        try check("Partial Undo preserves a new occupant and restores a folder",
+                  undoSession.undo(history).map(\.error) == [.undoConflict]
+                  && read(undoSource + "/Item.txt") == Data("new occupant".utf8)
+                  && read(undoSource + "/Folder/.hidden") == Data("hidden".utf8)
+                  && read(undoTarget + "/Item (2).txt") == Data("moving".utf8)
+                  && undoSession.undoRecords.count == 1)
+        try rejected("Reject an outdated Undo confirmation") { _ = try undoSession.undo(history) }
+        try fm.removeItem(atPath: undoSource + "/Item.txt")
+        try check("Retry Undo restores exact original name and identity", undoSession.undo(undoSession.undoRecords).isEmpty
+                  && inode(undoSource + "/Item.txt") == originalItem
+                  && read(undoTarget + "/Item.txt") == Data("existing".utf8)
+                  && !exists(undoTarget + "/Item (2).txt") && undoSession.undoRecords.isEmpty)
+        try rejected("Undo cannot replay") { _ = try undoSession.undo(history) }
+        try undoSession.cut([undoSource + "/Item.txt", undoSource + "/Folder"], id: id, clipboardVersion: 45)
+        let skipReview = try undoSession.review(selection: id, destination: undoTarget)
+        try check("Undo excludes skipped items", undoSession.confirm(skipReview, selection: id).map(\.error) == [.skipped]
+                  && undoSession.undoRecords.map(\.current.path) == [undoTarget + "/Folder"])
+        try fm.moveItem(atPath: undoTarget + "/Folder", toPath: undoTarget + "/Saved")
+        try mkdir(undoTarget + "/Folder")
+        try check("Undo rejects a replacement at the moved path", undoSession.undo(undoSession.undoRecords).first?.error == .changed
+                  && exists(undoTarget + "/Folder") && !exists(undoSource + "/Folder"))
+        try fm.removeItem(atPath: undoTarget + "/Folder")
+        try fm.moveItem(atPath: undoTarget + "/Saved", toPath: undoTarget + "/Folder")
+        try fm.moveItem(atPath: undoSource, toPath: undoSource + ".old")
+        try mkdir(undoSource)
+        try check("Undo rejects a replaced original parent", undoSession.undo(undoSession.undoRecords).first?.error == .changed
+                  && exists(undoTarget + "/Folder") && !exists(undoSource + "/Folder"))
+        let revoked = try FileMover(allowed: [AllowedFolder(undoTarget)])
+        try rejected("Undo rechecks grants") { try revoked.restore(history[1]) }
         let separate = try FileMover(allowed: [AllowedFolder(batch), AllowedFolder(target)])
         try write(batch + "/separate", "other")
         let between = try separate.review(separate.cut([batch + "/separate"]), into: target)

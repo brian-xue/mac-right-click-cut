@@ -1,13 +1,13 @@
 # Moving files from Finder
 
-Version 0.2.3 supports confirmed moves of files and folders within approved local folders on the same volume. The [walkthrough](../README.md#try-a-real-move) uses the normal move path, including folder approval and conflict resolution.
+Version 0.2.4 supports confirmed moves between approved local folders, including folders on separate volumes, and an in-app Undo action. The [walkthrough](../README.md#try-a-real-move) uses the normal move path, including folder approval and conflict resolution.
 
 ## From a Finder selection to a move
 
-1. The user picks folders in the [app](../App/main.swift) using `NSOpenPanel`. The app stores an allowlist of paths, device numbers and inodes in its preferences. There are no default grants. Removing a grant clears the current Cut. A parent grant still covers any nested folders.
+1. The user picks folders in the [app](../App/main.swift) using `NSOpenPanel`. The app stores an allowlist of paths, device numbers and inodes in its preferences. There are no default grants. For paths under `/Volumes`, the app also records a volume UUID. Editing grants clears the current Cut and Undo history. A parent grant still covers any nested folders.
 2. [FinderMenus](../Extension/FinderMenus.swift) collects the selected paths on Cut. The app opens the source parents under validated grants, reads each item’s device and inode without following links, and saves the selection in a [session](../App/MoveSession.swift). No file contents need to be read.
 3. Paste sends the selection ID and one destination. For the window background the extension uses the targeted URL. For a folder icon it uses the single selected folder. The app checks the selection ID and destination, then displays all paths for confirmation.
-4. [FileMover](../App/FileMover.swift) checks destination names before showing the dialog. After confirmation it reopens the destination and source parents, checks identities and uses an exclusive rename for each approved move. Skipped items and retryable failures remain pending. A missing or replaced source needs a new Cut.
+4. [FileMover](../App/FileMover.swift) checks destination names before showing the dialog. After confirmation it reopens the destination and source parents, checks identities and uses an exclusive rename to publish each approved move. A transfer between volumes requires a verified copy first. Skipped items and retryable failures remain pending. A missing or replaced source needs a new Cut.
 5. A distributed notification containing a selection ID clears only the matching Finder menu state. A new Cut replaces the previous selection. The app keeps no persistent history of moved files.
 
 ### Keeping or canceling a selection
@@ -24,6 +24,18 @@ All original names are reserved before looking for alternatives. A conflicting f
 
 The review cannot reserve a name on disk. If another process takes a name after review, the exclusive rename fails and a new Paste recalculates the choices.
 
+### Cross-volume transfers
+
+[VolumeTransfer](../App/VolumeTransfer.swift) creates a private staging directory in the destination folder. It walks the source using open directory descriptors, rejects links, special files, placeholders and nested devices, and copies regular files with `fcopyfile`. It requests file metadata and compares each data stream in chunks of up to 1 MiB. Empty files and hidden children are included. Metadata preservation depends on the filesystems. The verifier checks the data stream and file attributes used for identity and change detection, not every extended attribute or ACL.
+
+A second traversal checks the source and staged snapshots for changes. Only then can `renameatx_np` publish the staged item with `RENAME_EXCL`. If the destination name is taken, the source stays in place. After publication, the app checks both parent folders and the source and destination identities again, then calls [FileManager.trashItem](https://developer.apple.com/documentation/foundation/filemanager/trashitem%28at%3Aresultingitemurl%3A%29) on the source. If that last step fails, it reports the published copy and excludes the item from automatic retries. There is no permanent source deletion fallback.
+
+The transfer runs on a background task. The app serializes changes to the session during a move. A cross-volume transfer cannot be atomic. Other processes can still change a path or edit an open file between checks. An interrupted transfer can leave a hidden staging directory or both copies. Keep both drives mounted and avoid editing the source during transfer.
+
+### Undo
+
+[MoveSession](../App/MoveSession.swift) records the original and final path, parent identity and item identity only for successful items in the most recent successful Paste. Undo requires a second confirmation in the app. It uses the same authorization and identity checks and the exact original name, even for a Keep Both move. An occupied name blocks restoration. A partial Undo retains the unresolved items, except when a copy was already published and needs manual inspection. A cross-volume Undo creates a verified copy in the opposite direction and sends the current item to Trash. It does not fetch a previous version from Trash.
+
 ### Request transport and trust
 
 The extension calls [NSWorkspace.open](https://developer.apple.com/documentation/appkit/nsworkspace/open%28_%3Awithapplicationat%3Aconfiguration%3Acompletionhandler%3A%29) with an explicit app URL. Each [request](../Shared/MoveRequest.swift) uses a random UUID in the launch URL and a separate, host-local named pasteboard for the JSON payload. The general clipboard remains untouched. The app releases the named board on read. The extension schedules cleanup after 60 seconds for undelivered messages. Messages are limited to 1 MiB and expire after 60 seconds. This timeout applies to delivery only.
@@ -32,13 +44,13 @@ The extension calls [NSWorkspace.open](https://developer.apple.com/documentation
 
 ### Folder boundaries
 
-The app enforces its own allowlist. It opens the approved root with `O_NOFOLLOW_ANY`, checks the stored identity, then opens a validated relative directory with the same no-follow rule. A path prefix must end at a directory boundary. A named file must be a regular file or directory. The app rejects links, control characters, traversal components, nonlocal volumes, and paths under `Library/CloudStorage` or `Library/Mobile Documents`. Those checks cannot identify every synced folder. Avoid using cloud storage until provider behavior has been tested.
+The app enforces its own allowlist. It opens the approved root with `O_NOFOLLOW_ANY`, checks the stored identity, then opens a validated relative directory with the same no-follow rule. A path prefix must end at a directory boundary. A named file must be a regular file or directory. The app rejects links, control characters, traversal components, nonlocal volumes, and paths under `Library/CloudStorage` or `Library/Mobile Documents`. The mover also checks for the `SF_DATALESS` flag and items marked as [stored in iCloud](https://developer.apple.com/documentation/foundation/urlresourcevalues/isubiquitousitem). Those checks cannot identify every synced folder. Avoid using cloud storage until provider behavior has been tested.
 
 ## Finder Sync context
 
 Apple documents [selectedItemURLs()](https://developer.apple.com/documentation/findersync/fifindersynccontroller/selecteditemurls%28%29) and [targetedURL()](https://developer.apple.com/documentation/findersync/fifindersynccontroller/targetedurl%28%29) as context available during menu creation and menu actions. Neither API promises write access. Capture both values during the relevant callbacks and reject missing targets.
 
-Only the [extension](../Extension/Preview.entitlements) runs in App Sandbox in the current [build](../build.sh). Registering the home folder tells Finder where to offer menus. The extension has no explicit grant to write throughout that folder. Finder can also run separate extension instances for Open and Save panels, so an in-memory selection belongs to one process. [Apple’s Finder Sync guide](https://developer.apple.com/library/archive/documentation/General/Conceptual/ExtensibilityPG/Finder.html) recommends keeping stateful work outside the extension.
+Only the [extension](../Extension/Preview.entitlements) runs in App Sandbox in the current [build](../build.sh). The extension registers the home folder and visible local volumes under `/Volumes`, refreshing the list on mount and unmount. The extension has no explicit grant to write throughout that folder. Finder can also run separate extension instances for Open and Save panels, so an in-memory selection belongs to one process. [Apple’s Finder Sync guide](https://developer.apple.com/library/archive/documentation/General/Conceptual/ExtensibilityPG/Finder.html) recommends keeping stateful work outside the extension.
 
 ## Local results
 
@@ -68,6 +80,12 @@ The probe takes no input paths. It creates a private temporary directory, moves 
 | Destination lacked write permission | The move failed with `EACCES` and preserved the source. |
 
 The probe uses known fixture names and already-open parent directories. It does not validate arbitrary paths or authorize requests. Rechecking the device and inode helps detect stale selections, but a different process can still replace a source between the check and the rename.
+
+### Finder test in 0.2.4
+
+Two temporary APFS images were mounted while the extension was enabled. Each held an approved subfolder with a different `Example.txt`. Finder offered Cut on the source and Paste (Move) on the other volume. The confirmation previewed `Example (2).txt` and explained the Trash step. Keep Both moved the file, and both SHA-256 digests matched the originals. Canceling the first Undo dialog preserved both destination files. A second Undo restored the source name and contents, removed the numbered entry and left the existing destination file and inode unchanged. The test grants were removed and both images were ejected.
+
+The separate [volume tests](../Tests/volumes.sh) cover a multi-chunk file, an empty file, a hidden file in a Unicode subdirectory, Undo, a nested link, a late conflict, failure after publication and staging cleanup. Standard tests simulate cloud directory names locally. Live cloud providers and physical external drives were not used.
 
 ### Finder test in 0.2.3
 
@@ -111,10 +129,10 @@ If the app performs the move, evaluate a signed [App Group and XPC](https://deve
 
 ## Move semantics
 
-[FileManager.moveItem](https://developer.apple.com/documentation/foundation/filemanager/moveitem%28at%3Ato%3A%29) accepts a full destination URL including the filename. It reports an existing destination as an error and can copy then remove across volumes. For a strict same-volume policy, prefer [renameatx_np with RENAME_EXCL](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/rename.2) using open parent directories and single filenames. This lets the filesystem enforce the collision check during the rename.
+[FileManager.moveItem](https://developer.apple.com/documentation/foundation/filemanager/moveitem%28at%3Ato%3A%29) accepts a full destination URL including the filename. It reports an existing destination as an error and can copy then remove across volumes. For local publication, this project uses [renameatx_np with RENAME_EXCL](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/rename.2) using open parent directories and single filenames. This lets the filesystem enforce the collision check during the rename.
 
-Treat `EEXIST` as a conflict, `EXDEV` as an unsupported cross-volume move and `ENOTSUP` as missing filesystem support. Never retry with plain `rename`, which can replace an existing file. Same-folder pastes should do nothing. Reject moves into a folder’s own descendants. Report each result separately and retain only failed items for retry. Require a fresh Cut if the source identity changed.
+The mover treats `EEXIST` as a conflict and stops if the exclusive rename returns `EXDEV` or `ENOTSUP`. Never retry with plain `rename`, which can replace an existing file. Same-folder pastes should do nothing. Reject moves into a folder’s own descendants. Report each result separately and retain only failed items for retry. Require a fresh Cut if the source identity changed.
 
 ## Open questions
 
-Test protected folders, cloud providers and [file coordination](https://developer.apple.com/documentation/foundation/nsfilecoordinator/item%28at%3Adidmoveto%3A%29) separately. Finder’s installed scripting dictionary (`/System/Library/CoreServices/Finder.app/Contents/Resources/Finder.sdef`) exposes a move command without promising Finder undo. Avoid adding [Apple Events authorization](https://developer.apple.com/documentation/bundleresources/information-property-list/nsappleeventsusagedescription) solely for that possibility. Treat Finder’s ⌘Z behavior as unverified.
+Test protected folders, cloud providers and [file coordination](https://developer.apple.com/documentation/foundation/nsfilecoordinator/item%28at%3Adidmoveto%3A%29) separately. Finder’s installed scripting dictionary (`/System/Library/CoreServices/Finder.app/Contents/Resources/Finder.sdef`) exposes a move command without promising Finder undo. Avoid adding [Apple Events authorization](https://developer.apple.com/documentation/bundleresources/information-property-list/nsappleeventsusagedescription) solely for that possibility. The app’s Undo action has its own in-memory record and does not integrate with Finder’s ⌘Z history.

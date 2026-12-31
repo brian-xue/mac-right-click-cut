@@ -24,7 +24,7 @@ xcrun swiftc "${flags[@]}" -application-extension -parse-as-library \
     -Xlinker -e -Xlinker _NSExtensionMain -framework FinderSync \
     Shared/MoveRequest.swift Extension/FinderMenus.swift -o "$extension/Contents/MacOS/FinderMenus"
 xcrun swiftc "${flags[@]}" -swift-version 6 -framework FinderSync \
-    Shared/MoveRequest.swift App/FileMover.swift App/MoveSession.swift App/main.swift -o "$app/Contents/MacOS/RightClickCut"
+    Shared/MoveRequest.swift App/FileMover.swift App/VolumeTransfer.swift App/MoveSession.swift App/main.swift -o "$app/Contents/MacOS/RightClickCut"
 
 codesign --force --sign "${SIGN_IDENTITY:--}" --entitlements Extension/Preview.entitlements "$extension"
 codesign --force --sign "${SIGN_IDENTITY:--}" "$app"

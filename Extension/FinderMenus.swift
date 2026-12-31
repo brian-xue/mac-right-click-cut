@@ -11,10 +11,11 @@ final class FinderMenus: FIFinderSync {
 
     override init() {
         super.init()
-        // NSHomeDirectory() points at the extension's sandbox container.
-        guard let path = getpwuid(getuid())?.pointee.pw_dir else { return }
-        let home = URL(fileURLWithFileSystemRepresentation: path, isDirectory: true, relativeTo: nil)
-        finder.directoryURLs = [home]
+        refreshLocations()
+        for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(
+                self, selector: #selector(refreshLocations), name: name, object: nil)
+        }
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(completed(_:)), name: MoveRequest.completed,
             object: nil, suspensionBehavior: .deliverImmediately)
@@ -23,6 +24,19 @@ final class FinderMenus: FIFinderSync {
 
     deinit {
         DistributedNotificationCenter.default().removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+    }
+
+    @objc private func refreshLocations() {
+        // NSHomeDirectory() points at the extension's sandbox container.
+        guard let path = getpwuid(getuid())?.pointee.pw_dir else { return }
+        let home = URL(fileURLWithFileSystemRepresentation: path, isDirectory: true, relativeTo: nil)
+        let mounts = FileManager.default.mountedVolumeURLs(
+            includingResourceValuesForKeys: [.volumeIsLocalKey], options: .skipHiddenVolumes) ?? []
+        let local = mounts.filter {
+            $0.path.hasPrefix("/Volumes/") && (try? $0.resourceValues(forKeys: [.volumeIsLocalKey]).volumeIsLocal) == true
+        }
+        finder.directoryURLs = Set([home] + local)
     }
 
     override func menu(for kind: FIMenuKind) -> NSMenu? {

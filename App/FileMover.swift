@@ -4,6 +4,7 @@ import Foundation
 enum MoveError: LocalizedError, Equatable {
     case invalidSelection, invalidPath, unauthorized, changed, unsupported, sameFolder, descendant
     case conflict, skipped, nameUnavailable, system(Int32)
+    case cloud, unsafeTree, verification, copyKept(String), undoConflict
 
     var errorDescription: String? {
         switch self {
@@ -11,7 +12,12 @@ enum MoveError: LocalizedError, Equatable {
         case .invalidPath: "This path is too long or contains unsupported characters."
         case .unauthorized: "Use Add Folders to allow the source parent and destination, then try again."
         case .changed: "An item or folder changed. Check your allowed folders and choose Cut again."
-        case .unsupported: "Choose ordinary local files and folders on the same volume. Links are unsupported."
+        case .unsupported: "Choose ordinary files and folders on local volumes. Links are unsupported."
+        case .cloud: "Cloud storage and online-only items are unsupported. Use Finder’s built-in move instead."
+        case .unsafeTree: "Cross-volume moves require local files and folders without links, special files or nested volumes."
+        case .verification: "The copy could not be verified. The original was kept."
+        case .copyKept(let path): "The copy was published, but the move could not finish. Check the original and the copy at \(path)."
+        case .undoConflict: "The original name is occupied. Free it before retrying Undo."
         case .sameFolder: "This item is already in the destination."
         case .descendant: "A folder cannot move into itself or one of its subfolders."
         case .conflict: "The destination name was taken after review. Both items were kept."
@@ -49,7 +55,11 @@ private func validate(_ path: String) throws {
     else { throw MoveError.invalidPath }
     let lower = path.lowercased() + "/"
     guard !lower.contains("/library/cloudstorage/"), !lower.contains("/library/mobile documents/")
-    else { throw MoveError.unsupported }
+    else { throw MoveError.cloud }
+}
+
+private func requireLocal(_ path: String) throws {
+    if FileManager.default.isUbiquitousItem(at: URL(fileURLWithPath: path)) { throw MoveError.cloud }
 }
 
 private final class Directory {
@@ -74,6 +84,10 @@ private final class Directory {
             close(handle)
             throw MoveError.unsupported
         }
+        guard info.st_flags & UInt32(SF_DATALESS) == 0 else {
+            close(handle)
+            throw MoveError.cloud
+        }
         fd = handle
         id = FileID(info)
     }
@@ -83,6 +97,7 @@ private final class Directory {
     func item(_ name: String) throws -> SourceIdentity {
         var info = stat()
         guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { throw MoveError.system(errno) }
+        guard info.st_flags & UInt32(SF_DATALESS) == 0 else { throw MoveError.cloud }
         let kind = info.st_mode & S_IFMT
         guard (kind == S_IFREG || kind == S_IFDIR), info.st_dev == id.device else {
             throw MoveError.unsupported
@@ -114,11 +129,22 @@ private final class Directory {
 struct AllowedFolder: Codable, Equatable {
     let path: String
     private let id: FileID
+    private let volumeID: String?
+
+    private static func volumeID(at path: String) throws -> String? {
+        guard path.hasPrefix("/Volumes/") else { return nil }
+        let url = URL(fileURLWithPath: path, isDirectory: true)
+        guard let identifier = try url.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+        else { throw MoveError.unsupported }
+        return identifier
+    }
 
     init(_ path: String) throws {
         try validate(path)
         self.path = path
         id = try Directory(path).id
+        try requireLocal(path)
+        volumeID = try Self.volumeID(at: path)
     }
 
     fileprivate func covers(_ directory: String) -> Bool {
@@ -129,10 +155,16 @@ struct AllowedFolder: Codable, Equatable {
     fileprivate func openDirectory(_ path: String) throws -> Directory {
         try validate(self.path)
         let root = try Directory(self.path)
-        guard root.id == id else { throw MoveError.changed }
-        if path.utf8.elementsEqual(self.path.utf8) { return root }
-        let relative = String(decoding: path.utf8.dropFirst(self.path.utf8.count + 1), as: UTF8.self)
-        return try Directory(relative, relativeTo: root)
+        guard root.id == id, try Self.volumeID(at: self.path) == volumeID else { throw MoveError.changed }
+        let folder: Directory
+        if path.utf8.elementsEqual(self.path.utf8) {
+            folder = root
+        } else {
+            let relative = String(decoding: path.utf8.dropFirst(self.path.utf8.count + 1), as: UTF8.self)
+            folder = try Directory(relative, relativeTo: root)
+        }
+        try requireLocal(path)
+        return folder
     }
 }
 
@@ -161,12 +193,29 @@ struct MoveReview {
     var items: [CutItem] { plans.map(\.item) }
     let destination: String
     fileprivate let destinationID: FileID
+    var crossesVolumes: Bool {
+        plans.contains { plan in
+            if case .blocked = plan.action { return false }
+            return plan.item.parentID.device != destinationID.device
+        }
+    }
+}
+
+struct MoveRecord: Equatable {
+    let original: CutItem
+    let current: CutItem
+    var crossesVolumes: Bool { original.parentID.device != current.parentID.device }
 }
 
 struct MoveFailure {
     let item: CutItem
     let error: MoveError
-    var canRetry: Bool { error != .changed }
+    var canRetry: Bool {
+        switch error {
+        case .changed, .copyKept: false
+        default: true
+        }
+    }
 }
 
 // Reserve every original name before proposing alternatives. Otherwise an
@@ -226,7 +275,9 @@ struct FileMover {
             let parent = String(decoding: path.utf8[..<slash], as: UTF8.self)
             let name = String(decoding: path.utf8[path.utf8.index(after: slash)...], as: UTF8.self)
             let folder = try directory(parent)
-            return try CutItem(path: path, parent: parent, name: name, parentID: folder.id, identity: folder.item(name))
+            let identity = try folder.item(name)
+            try requireLocal(path)
+            return CutItem(path: path, parent: parent, name: name, parentID: folder.id, identity: identity)
         }
     }
 
@@ -238,8 +289,6 @@ struct FileMover {
             let action: MovePlan.Action
             if item.parentID == target.id {
                 action = .blocked(.sameFolder)
-            } else if item.parentID.device != target.id.device {
-                action = .blocked(.unsupported)
             } else if item.identity.id == target.id || destination.hasPrefix(item.path + "/") {
                 action = .blocked(.descendant)
             } else {
@@ -252,7 +301,8 @@ struct FileMover {
     }
 
     // Reopen the target after the confirmation dialog. A batch can succeed partially.
-    func move(_ review: MoveReview, conflicts: ConflictChoice = .skip) throws -> [MoveFailure] {
+    func move(_ review: MoveReview, conflicts: ConflictChoice = .skip,
+              onMoved: (MoveRecord) -> Void = { _ in }) throws -> [MoveFailure] {
         let target = try directory(review.destination)
         guard target.id == review.destinationID else { throw MoveError.changed }
         var failures = [MoveFailure]()
@@ -267,16 +317,8 @@ struct FileMover {
                     name = proposed
                 case .blocked(let reason): throw reason
                 }
-                let source = try directory(item.parent)
-                guard source.id == item.parentID else { throw MoveError.changed }
-                do {
-                    guard try source.item(item.name) == item.identity else { throw MoveError.changed }
-                } catch MoveError.unsupported {
-                    // A supported source has been replaced by a link or special file.
-                    throw MoveError.changed
-                }
-                // Never choose a different name after the user has confirmed.
-                try source.move(item.name, to: target, as: name)
+                let current = try transfer(item, into: review.destination, target: target, name: name)
+                onMoved(MoveRecord(original: item, current: current))
             } catch {
                 let reason = error as? MoveError ?? .changed
                 let stale = [MoveError.system(ENOENT), .system(ENOTDIR), .system(ELOOP)].contains(reason)
@@ -284,5 +326,45 @@ struct FileMover {
             }
         }
         return failures
+    }
+
+    func restore(_ record: MoveRecord) throws {
+        let original = record.original
+        let target = try directory(original.parent)
+        guard target.id == original.parentID else { throw MoveError.changed }
+        do {
+            _ = try transfer(record.current, into: original.parent, target: target, name: original.name)
+        } catch MoveError.conflict {
+            throw MoveError.undoConflict
+        }
+    }
+
+    private func transfer(_ item: CutItem, into destination: String, target: Directory, name: String) throws -> CutItem {
+        let source = try directory(item.parent)
+        guard source.id == item.parentID else { throw MoveError.changed }
+        do {
+            guard try source.item(item.name) == item.identity else { throw MoveError.changed }
+        } catch MoveError.unsupported {
+            throw MoveError.changed
+        }
+        try requireLocal(item.path)
+        let path = destination + "/" + name
+        try validate(path)
+        let identity: SourceIdentity
+        if source.id.device == target.id.device {
+            try source.move(item.name, to: target, as: name)
+            identity = item.identity
+        } else {
+            let transfer = VolumeTransfer(source: source.fd, target: target.fd,
+                                          sourceName: item.name, targetName: name)
+            identity = try withExtendedLifetime((source, target)) {
+                let published = try transfer.run(sourcePath: item.path, targetPath: path) {
+                    guard try directory(item.parent).id == source.id, try directory(destination).id == target.id,
+                          try source.item(item.name) == item.identity else { throw MoveError.changed }
+                }
+                return SourceIdentity(id: FileID(published), isDirectory: item.identity.isDirectory)
+            }
+        }
+        return CutItem(path: path, parent: destination, name: name, parentID: target.id, identity: identity)
     }
 }

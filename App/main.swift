@@ -5,13 +5,18 @@ import OSLog
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let window = NSWindow(
-        contentRect: NSRect(x: 0, y: 0, width: 550, height: 335),
+        contentRect: NSRect(x: 0, y: 0, width: 550, height: 366),
         styleMask: [.titled, .closable], backing: .buffered, defer: false
     )
     private let status = NSTextField(labelWithString: "")
     private let result = NSTextField(wrappingLabelWithString: "")
     private let folders = NSPopUpButton(frame: .zero, pullsDown: false)
     private let remove = NSButton(title: "Remove", target: nil, action: nil)
+    private let undo = NSButton(title: "Undo Last Move…", target: nil, action: nil)
+    private let progress = NSProgressIndicator()
+    private var working = false
+    private var cancelPendingCut = false
+    private let transferNotice = "Across volumes, copies are verified before the originals go to Trash."
     private let log = Logger(subsystem: "local.rightclickcut.preview", category: "moves")
     private let preferencesKey = "allowedFolders"
     private var session = MoveSession(allowed: [])
@@ -37,6 +42,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let settings = NSButton(title: "Finder Extensions…", target: self, action: #selector(showSettings))
         let test = NSButton(title: "Open Move Test", target: self, action: #selector(openDemo))
         let add = NSButton(title: "Add Folders…", target: self, action: #selector(addFolders))
+        undo.target = self
+        undo.action = #selector(reviewUndo)
+        undo.isEnabled = false
+        progress.style = .spinning
+        progress.controlSize = .small
+        progress.isDisplayedWhenStopped = false
         remove.target = self
         remove.action = #selector(removeFolder)
         folders.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -44,7 +55,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let controls = NSStackView(views: [folders, remove])
         result.textColor = .secondaryLabelColor
         let buttons = NSStackView(views: [add, test, settings])
-        let content = NSStackView(views: [heading, instructions, controls, buttons, status, result])
+        let history = NSStackView(views: [undo, progress, status])
+        let content = NSStackView(views: [heading, instructions, controls, buttons, history, result])
         content.orientation = .vertical
         content.alignment = .leading
         content.spacing = 14
@@ -108,7 +120,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         folders.isEnabled = remove.isEnabled
         if folders.numberOfItems == 0 {
             folders.addItem(withTitle: "No folders allowed")
-            result.stringValue = "Use Add Folders to allow a local folder inside your home folder."
+            result.stringValue = "Choose a local folder in your home folder or on a mounted drive."
         } else {
             folders.selectItem(at: folders.numberOfItems - 1)
             result.stringValue = "Choose Cut in Finder. Existing items will never be overwritten."
@@ -120,6 +132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         UserDefaults.standard.set(data, forKey: preferencesKey)
         if let id = session.selection { finish(id) }
         session = MoveSession(allowed: allowed)
+        undo.isEnabled = false
         refreshFolders()
         if !allowed.isEmpty {
             result.stringValue = "Folder access updated. Choose Cut in Finder to start a new move."
@@ -127,6 +140,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func addFolders() {
+        guard !working else { return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -140,8 +154,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 var allowed = session.mover.allowed
                 let home = FileManager.default.homeDirectoryForCurrentUser.path + "/"
                 for url in panel.urls {
-                    guard url.isFileURL, url.path.utf8.starts(with: home.utf8) else {
-                        result.stringValue = "Choose a local folder inside your home folder."
+                    guard url.isFileURL, url.path.utf8.starts(with: home.utf8) || url.path.hasPrefix("/Volumes/") else {
+                        result.stringValue = "Choose a local folder in your home folder or on a mounted drive."
                         return
                     }
                     let folder = try AllowedFolder(url.path)
@@ -154,6 +168,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func removeFolder() {
+        guard !working else { return }
         var allowed = session.mover.allowed
         guard allowed.indices.contains(folders.indexOfSelectedItem) else { return }
         allowed.remove(at: folders.indexOfSelectedItem)
@@ -172,7 +187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func expireCutIfNeeded() {
-        guard session.selection != nil,
+        guard !working, session.selection != nil,
               let id = session.expireIfChanged(NSPasteboard.general.changeCount) else { return }
         dismissCut(id, message: "Clipboard changed. Cut canceled.")
     }
@@ -182,6 +197,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             log.error("Missing or invalid request")
             result.stringValue = "Couldn’t read the request. Choose Cut again in Finder."
             showWindow()
+            return
+        }
+        if working {
+            switch message.action {
+            case .cut:
+                cancelPendingCut = true
+                finish(message.id)
+            case .cancel(let id):
+                if session.selection == id { cancelPendingCut = true }
+            case .paste:
+                break
+            }
+            result.stringValue = "A move is in progress. Wait for it to finish before starting another."
             return
         }
         do {
@@ -258,7 +286,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 alert.informativeText = "Check the destination and all source paths. Existing items will be kept."
             }
             if movable < count { alert.informativeText += " \(count - movable) can’t move here." }
-            alert.informativeText += " Finder Undo is unavailable."
+            if review.crossesVolumes { alert.informativeText += " " + transferNotice }
+            alert.informativeText += " Undo is available here until you close the app, change access or move something else."
             alert.addButton(withTitle: conflicts > 0 ? "Keep Both" : "Move").keyEquivalent = ""
             alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
             if canSkip { alert.addButton(withTitle: "Skip Conflicts").keyEquivalent = "" }
@@ -276,33 +305,85 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 result.stringValue = "Canceled. Choose Paste (Move) again to retry."
                 return
             }
+            perform(count: count, undoing: false) { state in
+                try state.confirm(review, selection: id, conflicts: choice)
+            }
+        }
+    }
+
+    @objc private func reviewUndo() {
+        let records = session.undoRecords
+        guard !working, !records.isEmpty, window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "Undo the last move?"
+        alert.informativeText = "Return these items to their original names and folders. Occupied names will be skipped."
+        if records.contains(where: \.crossesVolumes) { alert.informativeText += " " + transferNotice }
+        alert.accessoryView = details(records.map {
+            "From  \($0.current.path)\nTo      \($0.original.path)"
+        }.joined(separator: "\n\n"))
+        alert.addButton(withTitle: "Undo Move").keyEquivalent = ""
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        alert.beginSheetModal(for: window) { [self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            perform(count: records.count, undoing: true) { state in try state.undo(records) }
+        }
+    }
+
+    // File copying, verification and Trash can take time. Serialize session
+    // changes while the worker owns a snapshot of the confirmed selection.
+    private func perform(count: Int, undoing: Bool,
+                         operation: @escaping @Sendable (inout MoveSession) throws -> [MoveFailure]) {
+        guard !working else { return }
+        working = true
+        undo.isEnabled = false
+        remove.isEnabled = false
+        window.standardWindowButton(.closeButton)?.isEnabled = false
+        result.stringValue = undoing ? "Restoring items…" : "Moving items…"
+        progress.startAnimation(nil)
+        let worker = Task.detached(priority: .userInitiated) { [session] in
+            var state = session
+            let failures = try operation(&state)
+            return (state, failures)
+        }
+        Task {
+            defer {
+                working = false
+                window.standardWindowButton(.closeButton)?.isEnabled = true
+                undo.isEnabled = !session.undoRecords.isEmpty
+                remove.isEnabled = !session.mover.allowed.isEmpty
+                progress.stopAnimation(nil)
+                if cancelPendingCut, let id = session.selection, session.cancel(id) { finish(id) }
+                cancelPendingCut = false
+                expireCutIfNeeded()
+            }
             do {
-                let failures = try session.confirm(review, selection: id, conflicts: choice)
+                let (state, failures) = try await worker.value
+                if let id = session.selection, state.selection == nil { finish(id) }
+                session = state
                 let moved = count - failures.count
-                result.stringValue = "Moved \(moved) of \(count) \(count == 1 ? "item" : "items")."
-                log.notice("Moved \(moved) of \(count) item(s)")
-                if session.selection == nil { finish(id) }
+                let verb = undoing ? "Restored" : "Moved"
+                result.stringValue = "\(verb) \(moved) of \(count) \(count == 1 ? "item" : "items")."
+                log.notice("Completed \(moved) of \(count) item(s)")
                 if !failures.isEmpty {
                     if failures.allSatisfy({ $0.error == .skipped }) {
                         result.stringValue += " Skipped \(failures.count). Paste again to retry."
                     } else {
-                        reportFailures(failures)
+                        reportFailures(failures, undoing: undoing)
                     }
                 }
             } catch { result.stringValue = error.localizedDescription }
         }
     }
 
-    private func reportFailures(_ failures: [MoveFailure]) {
+    private func reportFailures(_ failures: [MoveFailure], undoing: Bool) {
         let report = NSAlert()
         report.messageText = result.stringValue
-        let remaining = failures.filter(\.canRetry).count
-        report.informativeText = "These items stayed in place."
+        let remaining = undoing ? session.undoRecords.count : failures.filter(\.canRetry).count
+        report.informativeText = "Check the affected items below."
         if remaining > 0 {
-            report.informativeText += " Paste again to retry \(remaining) \(remaining == 1 ? "item" : "items"), or use Cancel Cut in Finder."
-        }
-        if remaining < failures.count {
-            report.informativeText += " Missing or changed items need a fresh Cut."
+            report.informativeText += undoing
+                ? " Resolve conflicts, then choose Undo Last Move to retry."
+                : " Paste again to retry \(remaining) \(remaining == 1 ? "item" : "items"), or use Cancel Cut in Finder."
         }
         report.accessoryView = details(failures.map { "\($0.item.path)\n\($0.error.localizedDescription)" }.joined(separator: "\n\n"))
         report.beginSheetModal(for: window)
@@ -324,6 +405,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func finish(_ id: UUID) {
         DistributedNotificationCenter.default().postNotificationName(
             MoveRequest.completed, object: id.uuidString, userInfo: nil, deliverImmediately: true)
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        working ? .terminateCancel : .terminateNow
     }
 
     func applicationWillTerminate(_ notification: Notification) {
