@@ -6,7 +6,7 @@ import OSLog
 final class FinderMenus: FIFinderSync {
     private let finder = FIFinderSyncController.default()
     private let log = Logger(subsystem: "local.rightclickcut.preview", category: "menus")
-    private var selection: UUID?
+    private var selection: (id: UUID, clipboardVersion: Int)?
     private var message: String?
 
     override init() {
@@ -26,6 +26,10 @@ final class FinderMenus: FIFinderSync {
     }
 
     override func menu(for kind: FIMenuKind) -> NSMenu? {
+        // Copy in any app supersedes Cut. Never read the clipboard contents.
+        if let selection, selection.clipboardVersion != NSPasteboard.general.changeCount {
+            self.selection = nil
+        }
         let menu = NSMenu()
         menu.autoenablesItems = false
         let paste: Selector?
@@ -46,7 +50,10 @@ final class FinderMenus: FIFinderSync {
         if let paste, selection != nil {
             add("Paste (Move)", symbol: "clipboard", action: paste, to: menu)
         }
-        if let hint = message ?? (paste != nil && selection != nil ? "Confirm in Right Click Cut" : nil) {
+        if selection != nil {
+            add("Cancel Cut", symbol: "xmark.circle", action: #selector(cancelCut), to: menu)
+        }
+        if let hint = message {
             menu.addItem(withTitle: hint, action: nil, keyEquivalent: "").isEnabled = false
         }
         return menu.items.isEmpty ? nil : menu
@@ -61,10 +68,17 @@ final class FinderMenus: FIFinderSync {
     @objc private func cut() {
         guard let items = finder.selectedItemURLs(), (1...MoveRequest.limit).contains(items.count),
               items.allSatisfy(\.isFileURL) else { return }
-        let request = MoveRequest(.cut(items.map(\.path)))
-        selection = request.id
+        let version = NSPasteboard.general.changeCount
+        let request = MoveRequest(.cut(items.map(\.path), clipboardVersion: version))
+        selection = (request.id, version)
         log.notice("Cut selected \(items.count) item(s)")
         send(request, for: request.id, activate: false)
+    }
+
+    @objc private func cancelCut() {
+        guard let selection else { return }
+        send(MoveRequest(.cancel(selection: selection.id)), for: selection.id, activate: false)
+        self.selection = nil
     }
 
     @objc private func pasteHere() {
@@ -78,7 +92,8 @@ final class FinderMenus: FIFinderSync {
 
     private func paste(into target: URL) {
         guard let selection, target.isFileURL else { return }
-        send(MoveRequest(.paste(selection: selection, destination: target.path)), for: selection, activate: true)
+        guard selection.clipboardVersion == NSPasteboard.general.changeCount else { return cancelCut() }
+        send(MoveRequest(.paste(selection: selection.id, destination: target.path)), for: selection.id, activate: true)
     }
 
     private func send(_ request: MoveRequest, for id: UUID, activate: Bool) {
@@ -104,14 +119,14 @@ final class FinderMenus: FIFinderSync {
     }
 
     private func deliveryFailed(_ id: UUID) {
-        guard selection == id else { return }
+        guard selection?.id == id else { return }
         selection = nil
         message = "Open Right Click Cut and choose Cut again"
     }
 
     // A receipt can only dismiss the matching selection.
     @objc private func completed(_ notification: Notification) {
-        guard let selection, selection.uuidString == notification.object as? String else { return }
+        guard let selection, selection.id.uuidString == notification.object as? String else { return }
         self.selection = nil
         message = nil
         log.notice("Selection cleared")

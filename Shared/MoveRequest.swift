@@ -11,8 +11,9 @@ struct MoveRequest: Codable, Equatable {
     private static let lifetime: TimeInterval = 60
 
     enum Action: Codable, Equatable {
-        case cut([String])
+        case cut([String], clipboardVersion: Int)
         case paste(selection: UUID, destination: String)
+        case cancel(selection: UUID)
     }
 
     let id: UUID

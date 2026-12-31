@@ -10,11 +10,12 @@ cp App/Info.plist "$app/Contents/Info.plist"
 cp Extension/Info.plist "$extension/Contents/Info.plist"
 # The sample follows the same folder approval and move flow as any other file.
 demo=$(mktemp -d "build/Move Test.XXXXXXXX")
-mkdir -m 700 "$demo/Destination" "$demo/Batch" "$demo/Batch/Photos"
+mkdir -m 700 "$demo/Destination" "$demo/Batch" "$demo/Batch/Photos" "$demo/Name Conflicts"
 printf 'Right Click Cut sample for %s\n' "${demo##*/}" > "$demo/Move Me.txt"
 printf 'Batch sample\n' > "$demo/Batch/Notes.txt"
 printf 'Unicode sample\n' > "$demo/Batch/Résumé ☕.txt"
 printf 'Hidden sample\n' > "$demo/Batch/Photos/.hidden"
+printf 'Existing file. Keep this text.\n' > "$demo/Name Conflicts/Notes.txt"
 plutil -insert DemoFolder -string "${demo##*/}" "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist" "$extension/Contents/Info.plist" Extension/Preview.entitlements
 

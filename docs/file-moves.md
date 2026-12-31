@@ -1,14 +1,28 @@
 # Moving files from Finder
 
-Version 0.2.2 supports confirmed moves of files and folders within approved local folders on the same volume. The [walkthrough](../README.md#try-a-real-move) uses the normal move path, including folder approval.
+Version 0.2.3 supports confirmed moves of files and folders within approved local folders on the same volume. The [walkthrough](../README.md#try-a-real-move) uses the normal move path, including folder approval and conflict resolution.
 
 ## From a Finder selection to a move
 
 1. The user picks folders in the [app](../App/main.swift) using `NSOpenPanel`. The app stores an allowlist of paths, device numbers and inodes in its preferences. There are no default grants. Removing a grant clears the current Cut. A parent grant still covers any nested folders.
 2. [FinderMenus](../Extension/FinderMenus.swift) collects the selected paths on Cut. The app opens the source parents under validated grants, reads each item’s device and inode without following links, and saves the selection in a [session](../App/MoveSession.swift). No file contents need to be read.
 3. Paste sends the selection ID and one destination. For the window background the extension uses the targeted URL. For a folder icon it uses the single selected folder. The app checks the selection ID and destination, then displays all paths for confirmation.
-4. Only **Move** triggers [FileMover](../App/FileMover.swift). It reopens the destination and source parents, checks identities and performs one exclusive rename per item. A conflict leaves both entries in place. A partial success keeps just the failures for retry. Cancel leaves the selection intact.
+4. [FileMover](../App/FileMover.swift) checks destination names before showing the dialog. After confirmation it reopens the destination and source parents, checks identities and uses an exclusive rename for each approved move. Skipped items and retryable failures remain pending. A missing or replaced source needs a new Cut.
 5. A distributed notification containing a selection ID clears only the matching Finder menu state. A new Cut replaces the previous selection. The app keeps no persistent history of moved files.
+
+### Keeping or canceling a selection
+
+The extension records `NSPasteboard.general.changeCount` at Cut. Neither process reads or writes the contents of the general clipboard. The extension checks the counter when building menus and before Paste. The app also checks on receiving a Cut, activation, Paste and confirmation. This catches clipboard changes while a review is open without polling. A clipboard manager can change the counter too.
+
+**Cancel Cut** clears the extension selection and asks the app to dismiss only the matching selection and review. A delayed cancellation cannot clear a newer Cut. **Cancel** in a move dialog leaves the selection available for another Paste.
+
+### Name conflicts
+
+The review records an action for every item. A same-folder move, a folder inside itself or an unsupported destination gets an explanation instead of a proposed rename. The app checks destination entries with `fstatat` and `AT_SYMLINK_NOFOLLOW` so a dangling link also occupies a name.
+
+All original names are reserved before looking for alternatives. A conflicting file gets a numbered suffix before its last extension, while a folder or extensionless file gets the suffix at the end. The app tries numbers from 2 through 1000 and reserves each proposal within the batch. **Keep Both** uses the names shown in the review. **Skip Conflicts** moves only the available original names. No option replaces an existing entry.
+
+The review cannot reserve a name on disk. If another process takes a name after review, the exclusive rename fails and a new Paste recalculates the choices.
 
 ### Request transport and trust
 
@@ -54,6 +68,12 @@ The probe takes no input paths. It creates a private temporary directory, moves 
 | Destination lacked write permission | The move failed with `EACCES` and preserved the source. |
 
 The probe uses known fixture names and already-open parent directories. It does not validate arbitrary paths or authorize requests. Rechecking the device and inode helps detect stale selections, but a different process can still replace a source between the check and the rename.
+
+### Finder test in 0.2.3
+
+On macOS 27.2.1, **Cancel Cut** removed the pending menu entries and left the source unchanged. A separate test temporarily changed and restored the clipboard by pasting the test path in Finder’s Go to Folder sheet. The next Finder menu had no pending move. Pasting in the original directory displayed an explanation with only an OK button.
+
+The [conflict walkthrough](../README.md#try-a-name-conflict) moved two of the three items with **Skip Conflicts**. A second Paste listed only `Notes.txt`. **Keep Both** moved it as `Notes (2).txt`. Both versions, the Unicode file, the nested hidden file and the canceled sample retained their original device, inode and SHA-256 digest. The three moved entries disappeared from the source, then the test fixtures were restored and the temporary approval removed.
 
 ### Finder test in 0.2.2
 

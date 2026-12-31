@@ -81,6 +81,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidBecomeActive(_ notification: Notification) {
         refreshExtensionStatus()
+        expireCutIfNeeded()
     }
 
     private func refreshExtensionStatus() {
@@ -164,6 +165,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if ready { receive(urls[0]) } else { launchURLs.append(urls[0]) }
     }
 
+    private func dismissCut(_ id: UUID, message: String) {
+        finish(id)
+        if let reviewSheet { window.endSheet(reviewSheet, returnCode: .abort) }
+        result.stringValue = message
+    }
+
+    private func expireCutIfNeeded() {
+        guard session.selection != nil,
+              let id = session.expireIfChanged(NSPasteboard.general.changeCount) else { return }
+        dismissCut(id, message: "Clipboard changed. Cut canceled.")
+    }
+
     private func receive(_ url: URL) {
         guard let message = MoveRequest.consume(url) else {
             log.error("Missing or invalid request")
@@ -173,18 +186,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         do {
             switch message.action {
-            case .cut(let paths):
+            case .cut(let paths, let version):
                 if let reviewSheet { window.endSheet(reviewSheet, returnCode: .abort) }
                 if let old = session.selection { finish(old) }
                 do {
-                    try session.cut(paths, id: message.id)
+                    try session.cut(paths, id: message.id, clipboardVersion: version)
                 } catch {
                     finish(message.id)
                     throw error
                 }
-                result.stringValue = "Cut recorded. Choose Paste (Move) at the destination."
+                expireCutIfNeeded()
+                guard session.selection == message.id else { return }
+                result.stringValue = "Choose Paste (Move) at the destination or Cancel Cut in Finder."
                 log.notice("Recorded \(paths.count) item(s)")
+            case .cancel(let id):
+                guard session.cancel(id) else { return }
+                dismissCut(id, message: "Cut canceled. No files moved.")
             case .paste(let id, let destination):
+                expireCutIfNeeded()
                 guard id == session.selection else {
                     finish(id)
                     throw MoveError.invalidSelection
@@ -203,36 +222,90 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func present(_ review: MoveReview, id: UUID) {
         let alert = NSAlert()
-        let count = review.items.count
-        alert.messageText = "Move \(count) \(count == 1 ? "item" : "items")?"
-        alert.informativeText = "Check the destination and all source paths. Existing items will be kept. Finder Undo is unavailable."
-        alert.accessoryView = details("Destination\n\(review.destination)\n\nFrom\n" + review.items.map(\.path).joined(separator: "\n"))
-        alert.addButton(withTitle: "Move").keyEquivalent = ""
-        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        let count = review.plans.count
+        var renames = [String]()
+        var blocked = [String]()
+        var unchangedNames = [String]()
+        for plan in review.plans {
+            switch plan.action {
+            case .original:
+                unchangedNames.append(plan.item.path)
+            case .rename(let name):
+                renames.append("\(plan.item.path)\n    Keep Both → \(name)")
+            case .blocked(let error):
+                blocked.append("\(plan.item.path)\n    Stays here · \(error.localizedDescription)")
+            }
+        }
+        let paths = renames + blocked + unchangedNames
+        let ordinary = unchangedNames.count
+        let conflicts = renames.count
+        let movable = ordinary + conflicts
+        let canSkip = ordinary > 0 && conflicts > 0
+        alert.accessoryView = details("Destination\n\(review.destination)\n\nFrom\n" + paths.joined(separator: "\n\n"))
+        if movable == 0 {
+            alert.messageText = "These items can’t move here"
+            alert.informativeText = "Check the reasons below. Choose a different destination or cancel the Cut in Finder."
+            alert.addButton(withTitle: "OK")
+        } else {
+            alert.messageText = "Move \(movable) \(movable == 1 ? "item" : "items")?"
+            if conflicts > 0 {
+                alert.messageText = conflicts == 1 ? "1 name conflict" : "\(conflicts) name conflicts"
+                alert.informativeText = "Keep Both moves files and folders using the new names below."
+                if canSkip {
+                    alert.informativeText += " Skip Conflicts moves only the \(ordinary) nonconflicting \(ordinary == 1 ? "item" : "items")."
+                }
+            } else {
+                alert.informativeText = "Check the destination and all source paths. Existing items will be kept."
+            }
+            if movable < count { alert.informativeText += " \(count - movable) can’t move here." }
+            alert.informativeText += " Finder Undo is unavailable."
+            alert.addButton(withTitle: conflicts > 0 ? "Keep Both" : "Move").keyEquivalent = ""
+            alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+            if canSkip { alert.addButton(withTitle: "Skip Conflicts").keyEquivalent = "" }
+        }
         reviewSheet = alert.window
         alert.beginSheetModal(for: window) { [self] response in
             reviewSheet = nil
-            guard session.selection == id else { return }
-            guard response == .alertFirstButtonReturn else {
+            expireCutIfNeeded()
+            guard session.selection == id, movable > 0 else { return }
+            let choice: ConflictChoice
+            switch response {
+            case .alertFirstButtonReturn: choice = conflicts > 0 ? .keepBoth : .skip
+            case .alertThirdButtonReturn where canSkip: choice = .skip
+            default:
                 result.stringValue = "Canceled. Choose Paste (Move) again to retry."
                 return
             }
             do {
-                let failures = try session.confirm(review, selection: id)
+                let failures = try session.confirm(review, selection: id, conflicts: choice)
                 let moved = count - failures.count
                 result.stringValue = "Moved \(moved) of \(count) \(count == 1 ? "item" : "items")."
                 log.notice("Moved \(moved) of \(count) item(s)")
-                if failures.isEmpty {
-                    finish(id)
-                } else {
-                    let report = NSAlert()
-                    report.messageText = result.stringValue
-                    report.informativeText = "These items stayed in place. Paste again to retry them, or choose Cut for a new selection."
-                    report.accessoryView = details(failures.map { "\($0.item.path)\n\($0.reason)" }.joined(separator: "\n\n"))
-                    report.beginSheetModal(for: window)
+                if session.selection == nil { finish(id) }
+                if !failures.isEmpty {
+                    if failures.allSatisfy({ $0.error == .skipped }) {
+                        result.stringValue += " Skipped \(failures.count). Paste again to retry."
+                    } else {
+                        reportFailures(failures)
+                    }
                 }
             } catch { result.stringValue = error.localizedDescription }
         }
+    }
+
+    private func reportFailures(_ failures: [MoveFailure]) {
+        let report = NSAlert()
+        report.messageText = result.stringValue
+        let remaining = failures.filter(\.canRetry).count
+        report.informativeText = "These items stayed in place."
+        if remaining > 0 {
+            report.informativeText += " Paste again to retry \(remaining) \(remaining == 1 ? "item" : "items"), or use Cancel Cut in Finder."
+        }
+        if remaining < failures.count {
+            report.informativeText += " Missing or changed items need a fresh Cut."
+        }
+        report.accessoryView = details(failures.map { "\($0.item.path)\n\($0.error.localizedDescription)" }.joined(separator: "\n\n"))
+        report.beginSheetModal(for: window)
     }
 
     private func details(_ text: String) -> NSScrollView {

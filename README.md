@@ -3,7 +3,7 @@
 Right Click Cut adds **Cut** and **Paste (Move)** to the Finder context menu on macOS. Right-click selected files or folders and choose **Cut**. Then right-click inside the destination or on its folder icon and choose **Paste (Move)**.
 
 > [!IMPORTANT]
-> **Version 0.2.2 moves real files.** You choose which folders to allow and confirm each move. Existing items are preserved. Finder Undo is unavailable. Try the generated samples first.
+> **Version 0.2.3 moves real files.** You choose which folders to allow and confirm each move. The app previews name conflicts and never overwrites an existing item. Finder Undo is unavailable. Try the generated samples first.
 
 ## Installation
 
@@ -80,16 +80,27 @@ Click **Add Folders…**. Choose local folders inside your home folder and click
 3. Open **Destination**, right-click empty space, and choose **Paste (Move)**.
 4. Check the source and destination paths. Choose **Cancel** to leave everything in place and retry Paste, or click **Move** to confirm.
 5. Check that `Move Me.txt` is now in `Destination` and gone from its original location.
-6. To try a batch, open **Batch**, select all three items and choose **Cut**. Return to the test folder, right-click the **Destination** folder itself, and choose **Paste (Move)**. Check all three paths before confirming.
 
-To repeat, move the samples back in Finder. Rebuilding creates a fresh test folder that needs its own approval.
+### Try a name conflict
+
+1. Open **Batch**, select all three items and choose **Cut**. Return to the test folder and right-click **Name Conflicts**. Choose **Paste (Move)**.
+2. The destination already has a different `Notes.txt`. Check the proposed name, `Notes (2).txt`. Choose **Skip Conflicts** to move just the other file and the folder.
+3. Open **Name Conflicts** and choose **Paste (Move)** again. Only the skipped file should appear. Choose **Keep Both** to move it under the proposed name.
+4. Open both text files to check that each kept its original contents.
+
+To repeat, move the samples back and restore the original names in Finder. Rebuilding creates a fresh test folder that needs its own approval.
+
+### Cancel a Cut
+
+Right-click a file, folder or empty space in Finder and choose **Cancel Cut** to discard the pending selection. **Cancel** in the confirmation dialog only closes that dialog, so you can retry Paste elsewhere. Copying something in any app also cancels the pending Cut.
 
 ## Behavior and limits
 
-- Cut records up to 512 files and folders in memory. A new Cut replaces the previous one. The app leaves the system clipboard alone, and Finder’s Copy command does not cancel a Cut.
+- Cut records up to 512 files and folders in memory. A new Cut replaces the previous one. The app checks the system clipboard’s change count without reading or writing its contents. Any clipboard change, including one from a clipboard manager, can cancel a Cut.
 - Both locations must be on the same local volume. Use ordinary folders inside your home folder. Symbolic links, network drives, and cross-volume moves are unsupported. Avoid cloud-synced folders, including Desktop and Documents if synced.
 - Every Paste requires confirmation. Check all paths and cancel any unexpected request. Successful moves disappear from the pending selection.
-- If a name is taken, both items keep their contents. Other items can still move. Paste again in a different folder to retry just the failed items.
+- **Keep Both** moves conflicting items under the exact names shown in the dialog. **Skip Conflicts** is available when some items can move with their original names. Skipped items stay selected for another Paste.
+- If a name becomes occupied after review, the affected item stays in place. Paste again to review a new proposal. Pasting into the original folder leaves the item unchanged.
 - If an item or folder was replaced, choose Cut again. Re-add any allowed folder that you moved or replaced.
 
 ## Troubleshooting
@@ -100,7 +111,7 @@ The extension registers your home folder with Finder. Try right-clicking a sampl
 
 ### Paste (Move) is missing or the app asks for another Cut
 
-Check your allowed folders. Choose **Cut** again and right-click empty space inside the destination. Closing the app window, restarting the extension or changing folder access can clear your selection. If the app does not appear, open `build/Right Click Cut.app` once and retry.
+Check your allowed folders. Choose **Cut** again and right-click empty space inside the destination. Closing the app window, restarting the extension, copying something or changing folder access can clear your selection. If the app does not appear, open `build/Right Click Cut.app` once and retry.
 
 ## Run the automated checks
 
@@ -128,4 +139,4 @@ Then move `build/Right Click Cut.app` to the Trash in Finder. You can keep or re
 
 ## Tested configurations
 
-On an Apple silicon Mac running macOS 27.2.1 with Swift 6.4.2, Finder moved a single file and a mixed selection of files and a folder. Paste worked on both the window background and a folder icon. The walkthrough also verified cold launch, saved folder access, revocation, cancellation, conflicts and retry. Other macOS versions and Intel Macs remain untested.
+On an Apple silicon Mac running macOS 27.2.1 with Swift 6.4.2, Finder moved a single file and a mixed selection of files and a folder. Paste worked on both the window background and a folder icon. The walkthroughs verified cold launch, saved folder access, revocation, Cancel Cut, clipboard changes, Skip Conflicts and Keep Both. Other macOS versions and Intel Macs remain untested.
