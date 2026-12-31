@@ -1,6 +1,6 @@
 # Moving files from Finder
 
-For the first release, **move local items on the same volume only**. Cut records a selection in memory. Paste asks the containing app to perform the move. Keep both files on a name conflict and report the skipped item. The installed preview still performs no moves.
+Version 0.2.1 can **move one generated local sample**. Cut records a selection in memory. Paste asks the containing app to confirm and perform the move. Other source and destination pairs still use the menu preview.
 
 ## What the preview establishes
 
@@ -39,15 +39,25 @@ The probe uses known fixture names and already-open parent directories. It does 
 
 ## How to authorize a move
 
-### First Finder test
+### Finder test in 0.2.1
 
-Restrict the first end-to-end test to a newly generated sample and destination inside a private test directory. Try [NSWorkspace.open](https://developer.apple.com/documentation/appkit/nsworkspace/open%28_%3Awithapplicationat%3Aconfiguration%3Acompletionhandler%3A%29) targeting the containing app with a request to review the sample. Use a fixed sample identifier, validate the actual files and show both paths for confirmation. [Custom URLs can come from other apps](https://developer.apple.com/documentation/xcode/defining-a-custom-url-scheme-for-your-app). Never let a URL trigger an automatic move. A successful launch does not establish that a move succeeded. Test the handoff with the app closed and running, including cancellation.
+The extension calls [NSWorkspace.open](https://developer.apple.com/documentation/appkit/nsworkspace/open%28_%3Awithapplicationat%3Aconfiguration%3Acompletionhandler%3A%29) with a [review URL](../Shared/MoveDemo.swift) containing a build identifier and a request ID. [Custom URLs can come from other apps](https://developer.apple.com/documentation/xcode/defining-a-custom-url-scheme-for-your-app). The URL never specifies paths or authorizes a move. After confirmation, [SampleMover](../App/SampleMover.swift) checks both directory identities, the original file identity and sample contents, then requests an exclusive rename. A matching success notification only clears the pending selection.
+
+The following results came from the [Finder walkthrough](../README.md#try-a-real-move) on macOS 27.2.1. The automated tests run separately.
+
+| Scenario | Observed result |
+| --- | --- |
+| Extension registered before opening the new app | The first request failed with launch error `256`. The file stayed at the source. Opening the new app once and repeating Cut and Paste restored the workflow. The exact cause remains unconfirmed. |
+| Cancel, then retry without another Cut | The source stayed in place after Cancel. The next Paste prompted again and moved the file after confirmation. |
+| Quit the app, leave the extension enabled, repeat | Paste launched a new app process and showed the correct paths. The move succeeded. |
+| Verify both completed moves | The source path disappeared. The destination retained the original device, inode, size and SHA-256 digest. The extension acknowledged both moves and removed Paste (Move) from the menu. |
+| Preview control | The separate `Cut Demo.txt` stayed at the source and its destination remained empty. |
 
 ### Folder permissions
 
 Use an `NSOpenPanel` to let the user choose the smallest folders covering both the source parent and the destination. In the current unsandboxed app, enforce those boundaries in code. For a sandboxed mover, enable [user-selected read/write access](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.files.user-selected.read-write). Keep [app-scoped bookmarks](https://developer.apple.com/library/archive/documentation/Miscellaneous/Reference/EntitlementKeyReference/Chapters/EnablingAppSandbox.html) in the authorizing process. Resolve them with `.withSecurityScope`, refresh stale bookmarks, and balance access with `startAccessingSecurityScopedResource()` and `stopAccessingSecurityScopedResource()`. Handle denied access even within an approved folder. [Apple’s sandbox guide](https://developer.apple.com/documentation/security/accessing-files-from-the-macos-app-sandbox) distinguishes persistent bookmarks from temporary grants passed between processes.
 
-Both `NSOpenPanel` and the targeted `NSWorkspace.open` call passed a compile-time check with `-application-extension` on this SDK. Their behavior in a running Finder extension is unverified. If the extension itself can reliably obtain the folder grants, evaluate performing the move there to avoid a handoff.
+`NSOpenPanel` passed a compile-time check with `-application-extension` on this SDK. Its behavior in a running Finder extension remains unverified. If the extension itself can reliably obtain the folder grants, evaluate performing the move there to avoid a handoff.
 
 ### Moving without a confirmation dialog each time
 

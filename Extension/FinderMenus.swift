@@ -6,7 +6,10 @@ import OSLog
 final class FinderMenus: FIFinderSync {
     private let finder = FIFinderSyncController.default()
     private let log = Logger(subsystem: "local.rightclickcut.preview", category: "menus")
+    private let demo = MoveDemo()
     private var pending: [URL] = []
+    private var receipt: UUID?
+    private var deliveryFailed = false
     private var lastPreview: (destination: URL, count: Int, date: Date)?
 
     override init() {
@@ -15,7 +18,14 @@ final class FinderMenus: FIFinderSync {
         guard let path = getpwuid(getuid())?.pointee.pw_dir else { return }
         let home = URL(fileURLWithFileSystemRepresentation: path, isDirectory: true, relativeTo: nil)
         finder.directoryURLs = [home]
-        log.notice("Finder menu preview is ready")
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(sampleMoved(_:)), name: MoveDemo.completed,
+            object: nil, suspensionBehavior: .deliverImmediately)
+        log.notice("Finder menus ready for the move test")
+    }
+
+    deinit {
+        DistributedNotificationCenter.default().removeObserver(self)
     }
 
     override func menu(for kind: FIMenuKind) -> NSMenu? {
@@ -35,7 +45,11 @@ final class FinderMenus: FIFinderSync {
 
         if let destination {
             if !pending.isEmpty {
-                add("Paste (Move)", symbol: "clipboard", action: #selector(paste), to: menu)
+                let real = demo?.matches(pending, target: destination) == true
+                add("Paste (Move)", symbol: "clipboard", action: real ? #selector(requestMove) : #selector(pastePreview), to: menu)
+                var hint = real ? "Test file · Confirm in Right Click Cut" : "Preview only · No files will move"
+                if real && deliveryFailed { hint = "Couldn't open Right Click Cut · Try again" }
+                menu.addItem(withTitle: hint, action: nil, keyEquivalent: "").isEnabled = false
             } else if let preview = lastPreview, preview.destination.path == destination.path,
                       Date().timeIntervalSince(preview.date) < 30 {
                 let count = preview.count
@@ -44,9 +58,6 @@ final class FinderMenus: FIFinderSync {
             }
         }
         guard !menu.items.isEmpty else { return nil }
-        if !pending.isEmpty && destination != nil {
-            menu.addItem(withTitle: "Preview only · No files will move", action: nil, keyEquivalent: "").isEnabled = false
-        }
         return menu
     }
 
@@ -59,14 +70,47 @@ final class FinderMenus: FIFinderSync {
     @objc private func cut() {
         guard let items = finder.selectedItemURLs(), !items.isEmpty else { return }
         lastPreview = nil
+        receipt = nil
+        deliveryFailed = false
         pending = items
-        log.notice("Cut preview selected \(items.count) item(s)")
+        log.notice("Cut selected \(items.count) item(s)")
     }
 
-    @objc private func paste() {
+    @objc private func pastePreview() {
         guard !pending.isEmpty, let destination = finder.targetedURL() else { return }
         lastPreview = (destination, pending.count, Date())
         log.notice("Paste preview received a target for \(self.pending.count) item(s). Nothing moved.")
+        receipt = nil
         pending.removeAll()
+    }
+
+    @objc private func requestMove() {
+        guard let demo, let destination = finder.targetedURL(),
+              demo.matches(pending, target: destination) else { return }
+        let id = UUID()
+        receipt = id
+        deliveryFailed = false
+        let config = NSWorkspace.OpenConfiguration()
+        config.addsToRecentItems = false
+        config.allowsRunningApplicationSubstitution = false
+        log.notice("Requesting sample move confirmation")
+        NSWorkspace.shared.open([demo.reviewURL(id)], withApplicationAt: demo.app, configuration: config) {
+            [weak self] _, error in
+            guard let error else { return }
+            DispatchQueue.main.async {
+                guard let self, self.receipt == id else { return }
+                self.deliveryFailed = true
+                self.log.error("Review launch failed with code \((error as NSError).code)")
+            }
+        }
+    }
+
+    // The receipt only dismisses this selection. Notifications cannot move files.
+    @objc private func sampleMoved(_ notification: Notification) {
+        guard let receipt, let value = notification.object as? String,
+              receipt.uuidString == value else { return }
+        pending.removeAll()
+        self.receipt = nil
+        log.notice("Sample move acknowledged")
     }
 }
