@@ -9,6 +9,6 @@ mkdir -p build/ModuleCache
 cp -R App Extension Shared build.sh "$work/"
 RCC_MODULE_CACHE="$PWD/build/ModuleCache" SIGN_IDENTITY=- bash "$work/build.sh"
 xcrun swiftc -swift-version 6 -warnings-as-errors -module-cache-path build/ModuleCache \
-    Shared/MoveDemo.swift App/SampleMover.swift Tests/MoveTests.swift -o "$work/MoveTests"
+    Shared/MoveRequest.swift App/FileMover.swift App/MoveSession.swift Tests/MoveTests.swift -o "$work/MoveTests"
 cd "$work"
 ./MoveTests
